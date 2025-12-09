@@ -1,0 +1,474 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Mok's Mobile AR Storm</title>
+    <style>
+        body { 
+            margin: 0; 
+            overflow: hidden; 
+            background-color: #000; 
+            font-family: 'Courier New', sans-serif;
+            touch-action: none; /* 禁止手机默认触摸行为 */
+        }
+        
+        /* 容器：确保视频和Canvas重叠 */
+        #container {
+            position: relative;
+            width: 100vw;
+            height: 100vh;
+            overflow: hidden;
+        }
+
+        /* 视频层：作为背景，铺满屏幕 */
+        #video-input { 
+            position: absolute; 
+            top: 0; 
+            left: 0; 
+            width: 100%; 
+            height: 100%; 
+            object-fit: cover; /* 关键：裁剪视频以填充屏幕 */
+            transform: scaleX(-1); /* 镜像翻转，像照镜子一样 */
+            z-index: 0;
+        }
+
+        /* 3D层：覆盖在视频之上 */
+        #canvas-container { 
+            position: absolute; 
+            top: 0; 
+            left: 0; 
+            width: 100%; 
+            height: 100%; 
+            z-index: 1; 
+            pointer-events: none;
+        }
+
+        /* UI 层 */
+        #ui {
+            position: absolute; 
+            bottom: 30px; 
+            left: 20px; 
+            right: 20px;
+            color: #00ffff; 
+            z-index: 10;
+            text-shadow: 0 0 5px #000, 0 0 10px #00ffff; 
+            pointer-events: none;
+            text-align: center;
+        }
+        
+        h2 { margin: 0 0 5px 0; font-size: 1.2rem; }
+        #status { font-size: 0.9rem; opacity: 0.9; }
+
+        .loading-overlay {
+            position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+            background: #000; z-index: 100;
+            display: flex; justify-content: center; align-items: center;
+            flex-direction: column;
+            color: #00ffff;
+            transition: opacity 0.5s;
+        }
+        .spinner {
+            width: 40px; height: 40px;
+            border: 4px solid #333; border-top: 4px solid #00ffff;
+            border-radius: 50%;
+            animation: spin 1s linear infinite;
+            margin-bottom: 20px;
+        }
+        @keyframes spin { 0% { transform: rotate(0deg); } 100% { transform: rotate(360deg); } }
+    </style>
+</head>
+<body>
+
+    <div id="loading" class="loading-overlay">
+        <div class="spinner"></div>
+        <div id="loading-text">INITIALIZING SYSTEMS...</div>
+    </div>
+
+    <div id="container">
+        <video id="video-input" autoplay playsinline muted></video>
+        <div id="canvas-container"></div>
+        <div id="ui">
+            <h2>Mok's AR Core</h2>
+            <div id="status">Aligning sensors...</div>
+        </div>
+    </div>
+
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+                "@mediapipe/tasks-vision": "https://unpkg.com/@mediapipe/tasks-vision@0.10.9/vision_bundle.mjs"
+            }
+        }
+    </script>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { FilesetResolver, HandLandmarker } from '@mediapipe/tasks-vision';
+
+        // --- Configuration for Mobile ---
+        const PARTICLE_COUNT = 12000; // 降低数量以适应手机GPU
+        const PHYSICS = {
+            spring: 0.06,      
+            damping: 0.90,     
+            explodeForce: 1.5, 
+            windForce: 0.8,    // 增强风力，手机挥动幅度小
+            windThreshold: 8   // 降低触发风暴的挥手速度阈值
+        };
+
+        // --- Global State ---
+        let scene, camera, renderer, particles;
+        let handLandmarker;
+        let lastVideoTime = -1;
+        let isTransitioning = false;
+        let currentShape = 'sphere'; 
+        let targetPositions = new Float32Array(PARTICLE_COUNT * 3);
+        
+        // Physics Arrays
+        const pos = new Float32Array(PARTICLE_COUNT * 3);
+        const vel = new Float32Array(PARTICLE_COUNT * 3);
+        
+        // Hand State
+        let handCentroid = new THREE.Vector3();
+        let prevHandCentroid = new THREE.Vector3();
+        let handVelocity = new THREE.Vector3();
+        
+        // Screen/Video Ratios for AR alignment
+        let videoRatio = 1;
+        let screenRatio = 1;
+
+        // --- Shape Generators (Same logic, slightly tighter packing) ---
+        function generateSphere() {
+            const arr = new Float32Array(PARTICLE_COUNT * 3);
+            for(let i=0; i<PARTICLE_COUNT; i++) {
+                const r = 3.5 + Math.random() * 0.5; // Slightly smaller for mobile screens
+                const phi = Math.acos( -1 + ( 2 * i ) / PARTICLE_COUNT );
+                const theta = Math.sqrt( PARTICLE_COUNT * Math.PI ) * phi;
+                arr[i*3] = r * Math.cos(theta) * Math.sin(phi);
+                arr[i*3+1] = r * Math.sin(theta) * Math.sin(phi);
+                arr[i*3+2] = r * Math.cos(phi);
+            }
+            return arr;
+        }
+        
+        function generateTorus() {
+            const arr = new Float32Array(PARTICLE_COUNT * 3);
+            for(let i=0; i<PARTICLE_COUNT; i++) {
+                const u = Math.random() * Math.PI * 2;
+                const v = Math.random() * Math.PI * 2;
+                const R = 3.0; const r = 0.8;
+                arr[i*3] = (R + r * Math.cos(v)) * Math.cos(u);
+                arr[i*3+1] = (R + r * Math.cos(v)) * Math.sin(u);
+                arr[i*3+2] = r * Math.sin(v);
+            }
+            return arr;
+        }
+
+        function generateHeart() {
+            const arr = new Float32Array(PARTICLE_COUNT * 3);
+            for(let i=0; i<PARTICLE_COUNT; i++) {
+                let x, y, z, valid=false;
+                while(!valid) {
+                    x = (Math.random()-0.5)*4; y = (Math.random()-0.5)*4; z = (Math.random()-0.5)*2;
+                    const a = x*x + 2.25*y*y + z*z - 1;
+                    if (a*a*a - x*x*z*z*z - 0.1125*y*y*z*z*z <= 0) valid = true;
+                }
+                arr[i*3] = x*2.5; arr[i*3+1] = y*2.5 + 0.5; arr[i*3+2] = z*2.5;
+            }
+            return arr;
+        }
+
+        function generateStar() {
+             const arr = new Float32Array(PARTICLE_COUNT * 3);
+             for(let i=0; i<PARTICLE_COUNT; i++) {
+                const u = Math.random() * Math.PI * 2;
+                const v = Math.random() * Math.PI;
+                const r = 2.5 + 1.2 * Math.sin(5 * u) * Math.sin(5 * v);
+                arr[i*3] = r * Math.sin(v) * Math.cos(u);
+                arr[i*3+1] = r * Math.sin(v) * Math.sin(u);
+                arr[i*3+2] = r * Math.cos(v);
+             }
+             return arr;
+        }
+
+        function generateTextCanvas() {
+            const size = 256;
+            const cvs = document.createElement('canvas');
+            cvs.width = size; cvs.height = size;
+            const ctx = cvs.getContext('2d');
+            ctx.fillStyle = '#000'; ctx.fillRect(0,0,size,size);
+            ctx.fillStyle = '#fff'; 
+            ctx.font = 'bold 50px Arial'; 
+            ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+            ctx.fillText("我是", size/2, size/2 - 25);
+            ctx.fillText("Mok", size/2, size/2 + 25);
+
+            const imgData = ctx.getImageData(0,0,size,size);
+            const pixels = [];
+            for(let y=0; y<size; y+=2) {
+                for(let x=0; x<size; x+=2) {
+                    if(imgData.data[(y*size+x)*4] > 128) {
+                        pixels.push({x: (x/size-0.5)*8, y: -(y/size-0.5)*8});
+                    }
+                }
+            }
+            const arr = new Float32Array(PARTICLE_COUNT * 3);
+            if(pixels.length===0) return arr;
+            for(let i=0; i<PARTICLE_COUNT; i++) {
+                const p = pixels[i%pixels.length];
+                arr[i*3] = p.x; arr[i*3+1] = p.y; arr[i*3+2] = (Math.random()-0.5);
+            }
+            return arr;
+        }
+
+        const shapes = {
+            sphere: generateSphere(),
+            torus: generateTorus(),
+            heart: generateHeart(),
+            star: generateStar(),
+            text: generateTextCanvas()
+        };
+        targetPositions.set(shapes.sphere);
+
+        // --- Core Functions ---
+
+        async function init() {
+            // 1. Three.js Setup
+            scene = new THREE.Scene();
+            // No background color, let video show through
+            
+            camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 100);
+            camera.position.z = 14; // Back up a bit for mobile portrait view
+
+            renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true }); // alpha: true is key for AR
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+            document.getElementById('canvas-container').appendChild(renderer.domElement);
+
+            // 2. Particles
+            const geometry = new THREE.BufferGeometry();
+            geometry.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+            const material = new THREE.PointsMaterial({
+                color: 0x00ffff,
+                size: 0.18, // Bigger particles for small screens
+                blending: THREE.AdditiveBlending,
+                transparent: true,
+                opacity: 0.9,
+                depthWrite: false
+            });
+            particles = new THREE.Points(geometry, material);
+            scene.add(particles);
+
+            // 3. MediaPipe
+            const vision = await FilesetResolver.forVisionTasks("https://unpkg.com/@mediapipe/tasks-vision@0.10.9/wasm");
+            handLandmarker = await HandLandmarker.createFromOptions(vision, {
+                baseOptions: {
+                    modelAssetPath: "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
+                    delegate: "GPU"
+                },
+                runningMode: "VIDEO",
+                numHands: 1
+            });
+
+            // 4. Camera (Mobile Optimized)
+            const video = document.getElementById('video-input');
+            const constraints = {
+                audio: false,
+                video: {
+                    facingMode: "user", // Front camera
+                    width: { ideal: 1280 },
+                    height: { ideal: 720 }
+                }
+            };
+
+            try {
+                const stream = await navigator.mediaDevices.getUserMedia(constraints);
+                video.srcObject = stream;
+                video.addEventListener("loadeddata", () => {
+                    document.getElementById('loading').style.opacity = 0;
+                    setTimeout(() => document.getElementById('loading').style.display = 'none', 500);
+                    onWindowResize();
+                    animate();
+                });
+            } catch (err) {
+                alert("Camera access denied or not available: " + err);
+            }
+
+            window.addEventListener('resize', onWindowResize, false);
+        }
+
+        function onWindowResize() {
+            const w = window.innerWidth;
+            const h = window.innerHeight;
+            
+            camera.aspect = w / h;
+            camera.updateProjectionMatrix();
+            renderer.setSize(w, h);
+
+            // Update ratios for coordinate mapping
+            const video = document.getElementById('video-input');
+            if (video.videoWidth) {
+                videoRatio = video.videoWidth / video.videoHeight;
+                screenRatio = w / h;
+            }
+        }
+
+        // --- Logic ---
+        
+        function detectGesture(landmarks) {
+            const isExtended = (tip, base) => {
+                return Math.sqrt(Math.pow(tip.x - base.x, 2) + Math.pow(tip.y - base.y, 2)) > 0.06;
+            };
+
+            // Indices: Thumb:4, Index:8, Middle:12, Ring:16, Pinky:20
+            const thumbUp = isExtended(landmarks[4], landmarks[2]);
+            const indexUp = isExtended(landmarks[8], landmarks[5]);
+            const middleUp = isExtended(landmarks[12], landmarks[9]);
+            const ringUp = isExtended(landmarks[16], landmarks[13]);
+            const pinkyUp = isExtended(landmarks[20], landmarks[17]);
+
+            const count = [thumbUp, indexUp, middleUp, ringUp, pinkyUp].filter(Boolean).length;
+
+            if (count === 5) return { s: 'sphere', t: "Open Palm: Sphere" };
+            if (count === 0) return { s: 'torus', t: "Fist: Ring" };
+            if (indexUp && middleUp && !ringUp && !pinkyUp) return { s: 'text', t: "Victory: I am Mok" };
+            if (indexUp && !middleUp && !ringUp && !pinkyUp) return { s: 'star', t: "Index: Star" };
+            if (thumbUp && !indexUp && !middleUp && !ringUp && !pinkyUp) return { s: 'heart', t: "Thumb: Love" };
+            
+            return { s: currentShape, t: document.getElementById('status').innerText };
+        }
+
+        // Coordinate Mapping: Normalized MediaPipe (0-1) -> Three.js World
+        function mapLandmarkToWorld(x, y) {
+            // MediaPipe: x increases left-to-right, y increases top-to-bottom
+            // Three.js: 0,0 is center.
+            
+            // Adjust for object-fit: cover
+            // If screen is taller than video (portrait mobile), video is cropped left/right
+            // If screen is wider than video (desktop), video is cropped top/bottom
+            
+            let scaleX = 1, scaleY = 1;
+            
+            // Simplified approximation for cover effect
+            // In a real production app, we calculate exact crop offset
+            // Here we just map robustly to visible area
+            
+            const visibleX = (0.5 - x) * 16; // Standard width approx
+            const visibleY = (0.5 - y) * 10;
+            
+            // Adjust X for portrait mode narrowing
+            const aspectCorrection = camera.aspect < 1 ? 1.5 : 1; 
+            
+            return {
+                x: visibleX * aspectCorrection,
+                y: visibleY
+            };
+        }
+
+        function updatePhysics() {
+            const positions = particles.geometry.attributes.position.array;
+            
+            if (isTransitioning) {
+                isTransitioning = false;
+                for(let i=0; i<PARTICLE_COUNT; i++) {
+                    const idx = i*3;
+                    const r = Math.random();
+                    vel[idx] += (Math.random()-0.5) * PHYSICS.explodeForce;
+                    vel[idx+1] += (Math.random()-0.5) * PHYSICS.explodeForce;
+                    vel[idx+2] += (Math.random()-0.5) * PHYSICS.explodeForce;
+                }
+            }
+
+            for(let i=0; i<PARTICLE_COUNT; i++) {
+                const idx = i*3;
+                
+                // Spring
+                const ax = (targetPositions[idx] - positions[idx]) * PHYSICS.spring;
+                const ay = (targetPositions[idx+1] - positions[idx+1]) * PHYSICS.spring;
+                const az = (targetPositions[idx+2] - positions[idx+2]) * PHYSICS.spring;
+
+                vel[idx] += ax;
+                vel[idx+1] += ay;
+                vel[idx+2] += az;
+
+                // Wind/Storm
+                if (handVelocity.lengthSq() > PHYSICS.windThreshold * PHYSICS.windThreshold) {
+                    const dx = positions[idx] - handCentroid.x;
+                    const dy = positions[idx+1] - handCentroid.y;
+                    const dz = positions[idx+2]; 
+                    const distSq = dx*dx + dy*dy + dz*dz;
+                    
+                    if (distSq < 20) {
+                        const force = PHYSICS.windForce * (15 / (distSq + 1));
+                        vel[idx] += dx * force * 0.1 + handVelocity.x * 0.05;
+                        vel[idx+1] += dy * force * 0.1 + handVelocity.y * 0.05;
+                        vel[idx+2] += handVelocity.z * 0.05;
+                    }
+                }
+
+                // Damping & Apply
+                vel[idx] *= PHYSICS.damping;
+                vel[idx+1] *= PHYSICS.damping;
+                vel[idx+2] *= PHYSICS.damping;
+
+                positions[idx] += vel[idx];
+                positions[idx+1] += vel[idx+1];
+                positions[idx+2] += vel[idx+2];
+            }
+            particles.geometry.attributes.position.needsUpdate = true;
+        }
+
+        function animate() {
+            requestAnimationFrame(animate);
+            const video = document.getElementById('video-input');
+
+            if (video.currentTime !== lastVideoTime && !video.paused) {
+                lastVideoTime = video.currentTime;
+                const results = handLandmarker.detectForVideo(video, performance.now());
+                
+                if (results.landmarks && results.landmarks.length > 0) {
+                    const lm = results.landmarks[0];
+                    const centerIdx = 9; // Middle finger knuckle
+                    
+                    const worldPos = mapLandmarkToWorld(lm[centerIdx].x, lm[centerIdx].y);
+                    
+                    prevHandCentroid.copy(handCentroid);
+                    handCentroid.set(worldPos.x, worldPos.y, 0);
+                    
+                    // Calc Velocity
+                    handVelocity.subVectors(handCentroid, prevHandCentroid).multiplyScalar(8);
+
+                    // Depth Scale
+                    // Mobile cameras are wide, hands get big fast.
+                    const handSize = Math.abs(lm[0].y - lm[12].y); // Wrist to middle finger tip
+                    const targetScale = 0.4 + handSize * 4; 
+                    particles.scale.lerp(new THREE.Vector3(targetScale, targetScale, targetScale), 0.1);
+
+                    // Gesture
+                    const result = detectGesture(lm);
+                    if (result.s !== currentShape) {
+                        currentShape = result.s;
+                        targetPositions.set(shapes[currentShape]);
+                        isTransitioning = true;
+                        document.getElementById('status').innerText = result.t;
+                    }
+
+                } else {
+                    particles.scale.lerp(new THREE.Vector3(1,1,1), 0.05);
+                    handVelocity.set(0,0,0);
+                }
+            }
+
+            updatePhysics();
+            
+            // Rotation for idle visuals
+            particles.rotation.y += 0.002;
+
+            renderer.render(scene, camera);
+        }
+
+        init();
+    </script>
+</body>
+</html>
